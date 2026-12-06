@@ -2035,6 +2035,7 @@ fn the_layer_does_not_grow() {
         "SpellBookAdapters.xml",
         "ScriptLogFrame.xml",
         "FrameXMLFixes.xml",
+        "WorldMapAdapters.xml",
     ];
     assert_eq!(
         super::addons::Addon::layer().toc.files,

@@ -21,3 +21,5 @@ SpellBookAdapters.xml
 ScriptLogFrame.xml
 # Our fixes to the stock Lua.
 FrameXMLFixes.xml
+# The windowed world map: zoom, pan and coordinates over the stock WorldMapFrame.
+WorldMapAdapters.xml

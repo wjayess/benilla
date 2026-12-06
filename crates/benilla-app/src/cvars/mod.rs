@@ -968,6 +968,9 @@ fn load_config(world: &mut World) {
         // `gxApi` is the render backend, a fact about the machine that `sync_cvars` pushes live, so
         // it is never persisted.
         cvars.own_for_session("gxApi", None);
+        // `gxBackends` likewise: the APIs this machine runs, which `video::apply_boot_backend`
+        // fills in.
+        cvars.own_for_session("gxBackends", None);
         cvars.announce_locale_defaults();
         let (file_has_account, can_save) = match &stored {
             StoredConfig::Table(t) => (
@@ -3249,6 +3252,8 @@ mod tests {
             vec![
                 "accountName",
                 "gxApi",
+                "gxBackend",
+                "gxBackends",
                 "gxResolution",
                 "realmList",
                 "realmName"

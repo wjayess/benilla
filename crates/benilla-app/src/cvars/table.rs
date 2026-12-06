@@ -877,13 +877,25 @@ pub(crate) const REGISTERED: &[Registered] = &[
          on; its nearest equivalent, `gxResolution`, drops the interface with the world",
     ),
     // benilla's own: the graphics API the next launch asks wgpu for, read off `config.toml` before
-    // the renderer exists ([`crate::video::boot_backends`]); Windows only. `gxApi` still reports
-    // the live one. `$WGPU_BACKEND` overrides it for a session.
+    // the renderer exists ([`crate::video::boot_backends`]). "" is unset: boot validates the
+    // stored one against this OS and this machine, and saves the best available in place of a
+    // missing or invalid one. `gxApi` still reports the live one. `$WGPU_BACKEND` overrides it
+    // for a session.
     ours(
         "gxBackend",
-        "dx12",
+        "",
         "benilla's own — the reference's `gxApi` chose D3D9 or OpenGL; wgpu's choices are \
-         DirectX 12 and Vulkan, and `gxApi` here only reports the live backend",
+         DirectX 12 or Vulkan on Windows, Metal on macOS and Vulkan on Linux, and `gxApi` here \
+         only reports the live backend",
+    ),
+    // benilla's own: the graphics APIs this machine can run, best first and comma-separated, found
+    // at launch ([`crate::video::boot_backends`]) and owned by the session, so never saved. The
+    // Graphics API row offers these, and greys out when there is only one.
+    ours(
+        "gxBackends",
+        "",
+        "benilla's own — a fact about the machine for the options page; the reference had no \
+         choice of API to list",
     ),
     // benilla's own: the Graphics API prompt's "Yes" writes "1" before `ForceQuit()`;
     // the callback ([`crate::video::on_relaunch_cvar`]) arms a relaunch and writes "0" back, so

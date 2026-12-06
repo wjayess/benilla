@@ -44,3 +44,5 @@ __pycache__/
 /wow-addons-vanilla
 
 *.bat
+
+*.sh

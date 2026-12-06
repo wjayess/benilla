@@ -45,59 +45,161 @@ const BACKEND_ENV: &str = "WGPU_BACKEND";
 /// world load. Looked up where Bevy looks: the working folder, a bare relative path.
 const DXC_FILES: [&str; 2] = ["dxcompiler.dll", "dxil.dll"];
 
-/// Why this launch fell back from DX12 to Vulkan, kept for the log ([`report_backend_fallback`]),
-/// which is not up yet when the backend is chosen.
+/// A warning for the log about this launch's graphics API ([`report_backend_fallback`]),
+/// kept because [`boot_backends`] runs before the log exists.
 static BACKEND_FALLBACK: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 
-/// The backends the renderer may use, decided before it exists: `$WGPU_BACKEND` for a session,
-/// taken as given; else `gxBackend` off `config.toml`, "dx12" (the default) or "vulkan". DX12
-/// runs only with the shader compiler's libraries in the working folder ([`DXC_FILES`]); without
-/// them this launch runs on Vulkan and says so loudly ([`warn_backend_fallback`]). The setting is
-/// left as chosen, so DX12 is back as soon as the files are. Windows only; elsewhere wgpu's own
-/// default stands.
+/// What [`boot_backends`] decided before the app existed, for [`apply_boot_backend`] to put into
+/// the CVars once they are loaded.
+struct BootBackend {
+    /// The APIs this machine can run, best first, as `wgpu::Backend::to_str` names them.
+    available: Vec<&'static str>,
+    /// The API to save as `gxBackend`, when the stored one was missing or failed validation.
+    save: Option<&'static str>,
+}
+
+static BOOT_BACKEND: std::sync::OnceLock<BootBackend> = std::sync::OnceLock::new();
+
+/// benilla's own: the graphics APIs this OS can use, best first (the current, most widely used
+/// native API leads). Windows: DirectX 12, then Vulkan. macOS: Metal. Linux and the rest: Vulkan.
+fn platform_backends() -> &'static [wgpu::Backend] {
+    if cfg!(windows) {
+        &[wgpu::Backend::Dx12, wgpu::Backend::Vulkan]
+    } else if cfg!(target_os = "macos") {
+        &[wgpu::Backend::Metal]
+    } else {
+        &[wgpu::Backend::Vulkan]
+    }
+}
+
+/// The one-bit mask for `backend`.
+fn backends_of(backend: wgpu::Backend) -> wgpu::Backends {
+    match backend {
+        wgpu::Backend::Dx12 => wgpu::Backends::DX12,
+        wgpu::Backend::Vulkan => wgpu::Backends::VULKAN,
+        wgpu::Backend::Metal => wgpu::Backends::METAL,
+        wgpu::Backend::Gl => wgpu::Backends::GL,
+        _ => wgpu::Backends::empty(),
+    }
+}
+
+/// The shader compiler's files that are not in the working folder ([`DXC_FILES`]).
+fn missing_dxc() -> Vec<&'static str> {
+    DXC_FILES
+        .into_iter()
+        .filter(|file| std::fs::metadata(file).is_err())
+        .collect()
+}
+
+/// What this machine can run: every API of [`platform_backends`] with a real GPU behind it (a
+/// software adapter does not count), in the same order. DX12 also needs the shader compiler's
+/// files; the second value names them when DX12 has a GPU but lacks them.
+fn probe_backends() -> (Vec<wgpu::Backend>, Vec<&'static str>) {
+    let order = platform_backends();
+    let mask = order
+        .iter()
+        .fold(wgpu::Backends::empty(), |acc, &b| acc | backends_of(b));
+    // A throwaway instance, no validation layers: it only lists adapters.
+    let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
+        backends: mask,
+        flags: wgpu::InstanceFlags::empty(),
+        ..Default::default()
+    });
+    let mut dxc_missing = Vec::new();
+    let available = order
+        .iter()
+        .copied()
+        .filter(|&backend| {
+            let has_gpu = instance
+                .enumerate_adapters(backends_of(backend))
+                .iter()
+                .any(|a| a.get_info().device_type != wgpu::DeviceType::Cpu);
+            if !has_gpu {
+                return false;
+            }
+            if backend == wgpu::Backend::Dx12 {
+                dxc_missing = missing_dxc();
+                return dxc_missing.is_empty();
+            }
+            true
+        })
+        .collect();
+    (available, dxc_missing)
+}
+
+/// benilla's own: the graphics API this launch uses, decided before the renderer exists.
+/// `gxBackend` off `config.toml` stands when it names an API of this OS that this machine can run
+/// ([`probe_backends`]); otherwise (unset, misspelled, another OS's, no GPU for it, DX12 without
+/// its shader compiler) the best one available is used and saved ([`apply_boot_backend`]).
+/// `$WGPU_BACKEND` still overrides it for a session. `None` when nothing is available: wgpu then
+/// picks on its own.
 pub(crate) fn boot_backends() -> Option<wgpu::Backends> {
+    let (available, dxc_missing) = probe_backends();
+    let stored = crate::cvars::boot_cvar("gxBackend").unwrap_or_default();
+    let stored = stored.trim().to_ascii_lowercase();
+    let valid = available.iter().copied().find(|b| b.to_str() == stored);
+    let (chosen, save) = match valid {
+        Some(b) => (Some(b), None),
+        None => {
+            let best = available.first().copied();
+            (best, best.map(|b| b.to_str()))
+        }
+    };
+    // DX12 dropped for its missing files matters when it was asked for or would have been picked.
+    let wanted_dx12 = stored == "dx12"
+        || (valid.is_none() && platform_backends().first() == Some(&wgpu::Backend::Dx12));
+    if !dxc_missing.is_empty() && wanted_dx12 {
+        warn_backend_fallback(&dxc_missing, chosen);
+    }
+    if chosen.is_none() {
+        warn_no_backend();
+    }
+    let _ = BOOT_BACKEND.set(BootBackend {
+        available: available.iter().map(|b| b.to_str()).collect(),
+        save,
+    });
     if let Some(env) = wgpu::Backends::from_env() {
         return Some(env);
     }
-    if !cfg!(windows) {
-        return None;
-    }
-    let chosen = crate::cvars::boot_cvar("gxBackend").unwrap_or_else(|| "dx12".into());
-    Some(match chosen.trim().to_ascii_lowercase().as_str() {
-        "vulkan" => wgpu::Backends::VULKAN,
-        _ => {
-            let missing: Vec<&str> = DXC_FILES
-                .into_iter()
-                .filter(|file| std::fs::metadata(file).is_err())
-                .collect();
-            if missing.is_empty() {
-                wgpu::Backends::DX12
-            } else {
-                warn_backend_fallback(&missing);
-                wgpu::Backends::VULKAN
-            }
-        }
-    })
+    chosen.map(backends_of)
 }
 
-/// DX12 was chosen and the shader compiler is missing: a banner on stderr now, the same words in
+/// Startup, once `config.toml` is loaded: `gxBackends` (session-only) lists what
+/// [`boot_backends`] found, and a choice it made in place of a missing or invalid setting is
+/// written to `gxBackend`, which the next quiet-second save puts in `config.toml`.
+fn apply_boot_backend(mut cvars: ResMut<crate::cvars::Cvars>) {
+    let Some(boot) = BOOT_BACKEND.get() else {
+        return; // no renderer was set up by `crate::run` (a test app)
+    };
+    cvars.own_for_session("gxBackends", Some(&boot.available.join(",")));
+    if let Some(name) = boot.save {
+        let _ = cvars.set("gxBackend", name);
+        info!("graphics API: gxBackend set to {name}, the best this machine supports");
+    }
+}
+
+/// DX12 has a GPU but the shader compiler is missing: a banner on stderr now, the same words in
 /// the log once it is up.
-fn warn_backend_fallback(missing: &[&str]) {
+fn warn_backend_fallback(missing: &[&str], chosen: Option<wgpu::Backend>) {
     let folder = std::env::current_dir()
         .map(|d| d.display().to_string())
         .unwrap_or_else(|_| "the folder the game was started from".into());
+    let instead = match chosen {
+        Some(b) => format!("THIS LAUNCH USES {} INSTEAD", b.to_str().to_ascii_uppercase()),
+        None => "NO OTHER GRAPHICS API IS AVAILABLE".to_string(),
+    };
     let rule = "=".repeat(78);
     let message = format!(
         "{rule}\n\
-         GRAPHICS API: DirectX 12 is selected, but the DirectX Shader Compiler is missing.\n\
+         GRAPHICS API: DirectX 12 can't be used: the DirectX Shader Compiler is missing.\n\
          Missing: {missing}\n\
          Looked in: {folder}\n\
-         >>> THIS LAUNCH IS RUNNING ON VULKAN INSTEAD. <<<\n\
+         >>> {instead}. <<<\n\
          To use DirectX 12: download the latest release of\n\
          https://github.com/microsoft/DirectXShaderCompiler/releases, copy dxcompiler.dll and\n\
          dxil.dll from its bin\\x64 folder next to benilla.exe, and start the game from that\n\
-         folder (a shortcut's \"Start in\" must be that folder). Your Graphics API setting is\n\
-         kept, so DirectX 12 is used again as soon as both files are there.\n\
+         folder (a shortcut's \"Start in\" must be that folder). Then choose DirectX 12 under\n\
+         Options > Graphics > Graphics API.\n\
          {rule}",
         missing = missing.join(", "),
     );
@@ -105,6 +207,22 @@ fn warn_backend_fallback(missing: &[&str]) {
     *BACKEND_FALLBACK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(message);
+}
+
+/// No API of this OS has a GPU behind it: say so, and let wgpu choose.
+fn warn_no_backend() {
+    let names: Vec<&str> = platform_backends().iter().map(|b| b.to_str()).collect();
+    let message = format!(
+        "GRAPHICS API: none of {} found a GPU on this machine; letting wgpu choose",
+        names.join(", ")
+    );
+    eprintln!("{message}");
+    let mut slot = BACKEND_FALLBACK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if slot.is_none() {
+        *slot = Some(message);
+    }
 }
 
 /// Startup: the fallback's words in the log, line by line so each carries the log's prefix.
@@ -629,8 +747,10 @@ impl Plugin for VideoPlugin {
             // every `GetCVar`, so both read the screen the window has this frame.
             .add_systems(PreUpdate, show_screen_size)
             .add_systems(Startup, (log_display_session, check_window_pinned).chain())
-            // The DX12 → Vulkan fallback ([`boot_backends`]), once the log is up.
+            // The graphics API's warnings ([`boot_backends`]), once the log is up.
             .add_systems(Startup, report_backend_fallback)
+            // What boot found and chose, into the CVars once `config.toml` is loaded.
+            .add_systems(Startup, apply_boot_backend.after(crate::cvars::CvarLoad))
             .add_systems(
                 Update,
                 (

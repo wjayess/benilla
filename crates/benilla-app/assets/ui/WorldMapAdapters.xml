@@ -1,0 +1,353 @@
+<Ui>
+    <!--
+        benilla's own: a modern world map over the stock WorldMapFrame.xml.
+
+        Windowed: the map leaves the full-screen panel slot (UIPanelWindows) and opens as a
+        movable window parented to UIParent at a player-set scale, with no black-out behind it and
+        no keyboard capture, so the game keeps its movement keys while the map is open. Escape
+        closes it (UISpecialFrames). Drag its border to move it; Ctrl+wheel resizes it. Its centre
+        and scale persist as two CVars.
+
+        Zoom and pan: the map art (WorldMapDetailFrame) and its click surface (WorldMapButton) move
+        into a ScrollFrame cut to the stock map rect. Zoom is their scale inside an unscaled scroll
+        child sized to the zoomed map, so the scroll offsets stay in plain frame units. The wheel
+        zooms about the cursor (1x to 4x), a left drag pans, a click that did not drag is the
+        stock click, a right click zooms all the way out before it zooms the map out a level, and
+        a change of map resets the view. The stock cursor maths divide by the effective scale, so
+        the zone highlight and ProcessMapClick stay right at any zoom.
+
+        Icons keep their size: unit, corpse, flag and POI icons are counter-scaled, their stock
+        offsets (map units) multiplied by the zoom in their own units after the stock code sets
+        them. The player arrow is a WorldMapFrame model outside the clip, so it is re-placed and
+        hidden while the player is out of view.
+
+        Coordinates: the player's and the cursor's, 0 to 100, under the map.
+    -->
+    <Script><![CDATA[
+        local MAP_W, MAP_H = 1002, 668
+        local ZOOM_MIN, ZOOM_MAX, ZOOM_STEP = 1, 4, 1.25
+        local SCALE_MIN, SCALE_MAX, SCALE_STEP = 0.4, 1.0, 0.05
+        local DRAG_SLOP = 4
+
+        RegisterCVar("benillaWorldMapScale", "0.65")
+        RegisterCVar("benillaWorldMapPos", "")
+
+        BenillaWorldMap = { zoom = 1, h = 0, v = 0 }
+        local state = BenillaWorldMap
+
+        local function clamp(x, lo, hi)
+            if x < lo then return lo end
+            if x > hi then return hi end
+            return x
+        end
+
+        -- The window ---------------------------------------------------------------------------
+
+        UIPanelWindows["WorldMapFrame"] = nil
+        table.insert(UISpecialFrames, "WorldMapFrame")
+
+        WorldMapFrame:SetParent(UIParent)
+        WorldMapFrame:SetFrameStrata("HIGH")
+        WorldMapFrame:EnableKeyboard(nil)
+        WorldMapFrame:SetWidth(1024)
+        WorldMapFrame:SetHeight(768)
+        WorldMapFrame:SetMovable(1)
+        WorldMapFrame:EnableMouse(1)
+        WorldMapFrame:RegisterForDrag("LeftButton")
+        if WorldMapFrame.SetClampedToScreen then
+            WorldMapFrame:SetClampedToScreen(1)
+        end
+        BlackoutWorld:Hide()
+
+        function BenillaWorldMap_WindowScale()
+            local s = tonumber(GetCVar("benillaWorldMapScale")) or 0.65
+            return clamp(s, SCALE_MIN, SCALE_MAX)
+        end
+
+        -- Place the window at its saved centre (UIParent units), else the screen's centre.
+        function BenillaWorldMap_PlaceWindow()
+            local s = BenillaWorldMap_WindowScale()
+            WorldMapFrame:SetScale(s)
+            WorldMapFrame:ClearAllPoints()
+            local _, _, x, y = string.find(GetCVar("benillaWorldMapPos") or "", "^(%-?[%d%.]+),(%-?[%d%.]+)$")
+            x, y = tonumber(x), tonumber(y)
+            if x and y then
+                WorldMapFrame:SetPoint("CENTER", UIParent, "BOTTOMLEFT", x / s, y / s)
+            else
+                WorldMapFrame:SetPoint("CENTER", UIParent, "CENTER", 0, 0)
+            end
+        end
+
+        function BenillaWorldMap_SaveWindow()
+            local s = WorldMapFrame:GetScale()
+            local x, y = WorldMapFrame:GetCenter()
+            if x and y then
+                SetCVar("benillaWorldMapPos", string.format("%.1f,%.1f", x * s, y * s))
+            end
+        end
+
+        WorldMapFrame:SetScript("OnDragStart", function()
+            this:StartMoving()
+        end)
+        WorldMapFrame:SetScript("OnDragStop", function()
+            this:StopMovingOrSizing()
+            BenillaWorldMap_SaveWindow()
+        end)
+
+        -- The stock OnShow fits the frame to the screen (SetupFullscreenScale); the window's own
+        -- scale and place go over it, and each open starts unzoomed so the ping lands right.
+        local stockOnShow = WorldMapFrame:GetScript("OnShow")
+        WorldMapFrame:SetScript("OnShow", function()
+            if stockOnShow then stockOnShow() end
+            BenillaWorldMap_PlaceWindow()
+            BenillaWorldMap_SetView(1, 0, 0)
+        end)
+
+        -- The scroll frame ---------------------------------------------------------------------
+
+        local scroll = CreateFrame("ScrollFrame", "BenillaWorldMapScroll", WorldMapFrame)
+        scroll:SetWidth(MAP_W)
+        scroll:SetHeight(MAP_H)
+        scroll:SetPoint("TOPLEFT", WorldMapPositioningGuide, "TOP", -502, -69)
+        local child = CreateFrame("Frame", "BenillaWorldMapScrollChild", scroll)
+        child:SetWidth(MAP_W)
+        child:SetHeight(MAP_H)
+        scroll:SetScrollChild(child)
+
+        WorldMapDetailFrame:SetParent(child)
+        WorldMapDetailFrame:ClearAllPoints()
+        WorldMapDetailFrame:SetPoint("TOPLEFT", child, "TOPLEFT", 0, 0)
+        WorldMapButton:SetParent(child)
+        WorldMapButton:ClearAllPoints()
+        WorldMapButton:SetPoint("TOPLEFT", WorldMapDetailFrame, "TOPLEFT", 0, 0)
+
+        -- The zone name stays put over the map rather than riding the zoom.
+        WorldMapFrameAreaFrame:SetParent(WorldMapFrame)
+        WorldMapFrameAreaFrame:ClearAllPoints()
+        WorldMapFrameAreaFrame:SetPoint("TOP", scroll, "TOP", 0, -10)
+
+        -- Levels: the map above the window's art, its icons above the map, the controls that sit
+        -- over the map (the magnifying glass, the area name) and the arrow above those.
+        local base = WorldMapFrame:GetFrameLevel()
+        scroll:SetFrameLevel(base + 1)
+        child:SetFrameLevel(base + 2)
+        WorldMapDetailFrame:SetFrameLevel(base + 3)
+        WorldMapButton:SetFrameLevel(base + 4)
+        local kids = { WorldMapButton:GetChildren() }
+        for i = 1, table.getn(kids) do
+            kids[i]:SetFrameLevel(base + 5)
+        end
+        WorldMapPlayer:SetFrameLevel(base + 6)
+        WorldMapFrameAreaFrame:SetFrameLevel(base + 7)
+        WorldMapMagnifyingGlassButton:SetFrameLevel(base + 7)
+        local frameKids = { WorldMapFrame:GetChildren() }
+        for i = 1, table.getn(frameKids) do
+            local k = frameKids[i]
+            if k:GetObjectType() == "Model" and not k:GetName() then
+                k:SetFrameLevel(base + 8) -- the player arrow (CreateWorldMapArrowFrame)
+                state.arrow = k
+            end
+        end
+
+        -- The view -----------------------------------------------------------------------------
+
+        -- zoom in 1..4; h and v the view's top-left inside the zoomed map, in frame units.
+        function BenillaWorldMap_SetView(zoom, h, v)
+            zoom = clamp(zoom, ZOOM_MIN, ZOOM_MAX)
+            local zw, zh = MAP_W * zoom, MAP_H * zoom
+            state.zoom = zoom
+            state.h = clamp(h, 0, zw - MAP_W)
+            state.v = clamp(v, 0, zh - MAP_H)
+            child:SetWidth(zw)
+            child:SetHeight(zh)
+            WorldMapDetailFrame:SetScale(zoom)
+            WorldMapButton:SetScale(zoom)
+            scroll:UpdateScrollChildRect()
+            scroll:SetHorizontalScroll(-state.h)
+            scroll:SetVerticalScroll(state.v)
+            BenillaWorldMap_ScalePOIs()
+        end
+
+        -- The cursor in the scroll frame's units from its top-left, or nil off the map.
+        local function cursorInView()
+            local x, y = GetCursorPosition()
+            local s = scroll:GetEffectiveScale()
+            x, y = x / s, y / s
+            local left, top = scroll:GetLeft(), scroll:GetTop()
+            if not left then return nil end
+            local cx, cy = x - left, top - y
+            if cx < 0 or cy < 0 or cx > MAP_W or cy > MAP_H then return nil end
+            return cx, cy
+        end
+
+        -- Zoom by `factor` about the cursor (else the view's centre).
+        function BenillaWorldMap_ZoomBy(factor)
+            local cx, cy = cursorInView()
+            if not cx then cx, cy = MAP_W / 2, MAP_H / 2 end
+            local z = state.zoom
+            local nz = clamp(z * factor, ZOOM_MIN, ZOOM_MAX)
+            if nz == z then return end
+            local mx, my = (state.h + cx) / z, (state.v + cy) / z
+            BenillaWorldMap_SetView(nz, mx * nz - cx, my * nz - cy)
+        end
+
+        -- Icons -------------------------------------------------------------------------------
+
+        -- Re-seat `f` (anchored by the stock code in map units) at the zoom, counter-scaled.
+        local function seat(f, rx, ry)
+            local point, rel, relPoint = f:GetPoint(1)
+            if not point then return end
+            f:SetScale(1 / state.zoom)
+            f:ClearAllPoints()
+            f:SetPoint(point, rel, relPoint, rx * state.zoom, ry * state.zoom)
+        end
+
+        local function reseatStockSet(f)
+            local _, _, _, x, y = f:GetPoint(1)
+            if x then seat(f, x, y) end
+        end
+
+        -- POIs: the stock update seats them once per map update; their map-unit offsets are kept
+        -- so a zoom change can re-seat them.
+        function BenillaWorldMap_ScalePOIs()
+            for i = 1, NUM_WORLDMAP_POIS do
+                local poi = getglobal("WorldMapFramePOI" .. i)
+                if poi and poi:IsShown() and poi.benillaX then
+                    seat(poi, poi.benillaX, poi.benillaY)
+                end
+            end
+        end
+
+        local lastContinent, lastZone
+        local stockUpdate = WorldMapFrame_Update
+        function WorldMapFrame_Update()
+            stockUpdate()
+            local c, z = GetCurrentMapContinent(), GetCurrentMapZone()
+            if c ~= lastContinent or z ~= lastZone then
+                lastContinent, lastZone = c, z
+                if state.zoom ~= 1 then BenillaWorldMap_SetView(1, 0, 0) end
+            end
+            for i = 1, NUM_WORLDMAP_POIS do
+                local poi = getglobal("WorldMapFramePOI" .. i)
+                if poi and poi:IsShown() then
+                    local _, _, _, x, y = poi:GetPoint(1)
+                    poi.benillaX, poi.benillaY = x, y
+                end
+            end
+            BenillaWorldMap_ScalePOIs()
+        end
+
+        -- Units, corpse and flags: the stock OnUpdate seats every shown one each frame, so each is
+        -- re-seated right after it, never twice from the same offsets.
+        local unitIcons = { WorldMapPlayer, WorldMapCorpse }
+        for i = 1, 4 do table.insert(unitIcons, getglobal("WorldMapParty" .. i)) end
+        for i = 1, 40 do table.insert(unitIcons, getglobal("WorldMapRaid" .. i)) end
+        for i = 1, NUM_WORLDMAP_FLAGS do table.insert(unitIcons, getglobal("WorldMapFlag" .. i)) end
+
+        -- The arrow, outside the clip: re-placed at the zoom, hidden while the player is out of view.
+        local function placeArrow()
+            local px, py = GetPlayerMapPosition("player")
+            if px == 0 and py == 0 then return end
+            local ax, ay = px * MAP_W * state.zoom, py * MAP_H * state.zoom
+            local inView = ax >= state.h and ax <= state.h + MAP_W
+                and ay >= state.v and ay <= state.v + MAP_H
+            if inView then
+                -- The arrow is a WorldMapFrame child: offsets in its units, the map's times the zoom.
+                PositionWorldMapArrowFrame("CENTER", "WorldMapDetailFrame", "TOPLEFT", ax, -ay)
+                ShowWorldMapArrowFrame(1)
+            else
+                ShowWorldMapArrowFrame(nil)
+            end
+        end
+
+        -- Coordinates -------------------------------------------------------------------------
+
+        local coords = WorldMapFrame:CreateFontString("BenillaWorldMapCoords", "OVERLAY", "GameFontNormal")
+        coords:SetPoint("TOP", scroll, "BOTTOM", 0, -8)
+        local coordsElapsed = 0
+
+        local function updateCoords(elapsed)
+            coordsElapsed = coordsElapsed + elapsed
+            if coordsElapsed < 0.05 then return end
+            coordsElapsed = 0
+            local text
+            local px, py = GetPlayerMapPosition("player")
+            if px ~= 0 or py ~= 0 then
+                text = string.format("Player: %.1f, %.1f", px * 100, py * 100)
+            else
+                text = "Player: --"
+            end
+            local cx, cy = cursorInView()
+            if cx then
+                local mx = (state.h + cx) / (MAP_W * state.zoom)
+                local my = (state.v + cy) / (MAP_H * state.zoom)
+                text = text .. string.format("     Cursor: %.1f, %.1f", mx * 100, my * 100)
+            end
+            coords:SetText(text)
+        end
+
+        -- The map surface ---------------------------------------------------------------------
+
+        WorldMapButton:EnableMouseWheel(1)
+        WorldMapButton:SetScript("OnMouseWheel", function()
+            if IsControlKeyDown() then
+                local s = clamp(BenillaWorldMap_WindowScale() + arg1 * SCALE_STEP, SCALE_MIN, SCALE_MAX)
+                BenillaWorldMap_SaveWindow()
+                SetCVar("benillaWorldMapScale", string.format("%.2f", s))
+                BenillaWorldMap_PlaceWindow()
+                BenillaWorldMap_SaveWindow()
+            elseif arg1 > 0 then
+                BenillaWorldMap_ZoomBy(ZOOM_STEP)
+            else
+                BenillaWorldMap_ZoomBy(1 / ZOOM_STEP)
+            end
+        end)
+
+        WorldMapButton:SetScript("OnMouseDown", function()
+            if arg1 ~= "LeftButton" then return end
+            local x, y = GetCursorPosition()
+            state.drag = { x = x, y = y, h = state.h, v = state.v, moved = nil }
+        end)
+
+        WorldMapButton:SetScript("OnMouseUp", function()
+            local drag = state.drag
+            state.drag = nil
+            if arg1 == "LeftButton" and drag and drag.moved then
+                return -- a pan, not a click
+            end
+            if arg1 == "RightButton" and state.zoom > 1 then
+                BenillaWorldMap_SetView(1, 0, 0)
+                return
+            end
+            WorldMapButton_OnClick(arg1)
+        end)
+
+        local stockButtonUpdate = WorldMapButton:GetScript("OnUpdate")
+        WorldMapButton:SetScript("OnUpdate", function()
+            local drag = state.drag
+            if drag then
+                local x, y = GetCursorPosition()
+                local s = scroll:GetEffectiveScale()
+                local dx, dy = (x - drag.x) / s, (y - drag.y) / s
+                if drag.moved or math.abs(dx) > DRAG_SLOP or math.abs(dy) > DRAG_SLOP then
+                    drag.moved = 1
+                    BenillaWorldMap_SetView(state.zoom, drag.h - dx, drag.v + dy)
+                end
+            end
+            if stockButtonUpdate then stockButtonUpdate() end
+            if state.zoom ~= 1 then
+                for i = 1, table.getn(unitIcons) do
+                    local f = unitIcons[i]
+                    if f and f:IsShown() then reseatStockSet(f) end
+                end
+            else
+                for i = 1, table.getn(unitIcons) do
+                    local f = unitIcons[i]
+                    if f and f:GetScale() ~= 1 then f:SetScale(1) end
+                end
+            end
+            placeArrow()
+            updateCoords(arg1 or 0)
+        end)
+    ]]></Script>
+</Ui>

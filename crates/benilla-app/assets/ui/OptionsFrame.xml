@@ -440,7 +440,7 @@
             "Chooses the graphics API the game draws with: DirectX 12 or Vulkan.\n\n"
             .. "Your choice is saved right away and takes effect the next time the game starts."
 
-        BENILLA_GRAPHICS_API_NAMES = { dx12 = "DirectX 12", vulkan = "Vulkan" }
+        BENILLA_GRAPHICS_API_NAMES = { dx12 = "DirectX 12", vulkan = "Vulkan", metal = "Metal" }
 
         function BenillaGraphicsApi_Name(value)
             return BENILLA_GRAPHICS_API_NAMES[string.lower(value or "")] or value
@@ -935,6 +935,30 @@
                 -- UIOptionsFrame.lua:722-726: Right ActionBar 2 needs Right ActionBar.
                 BenillaOptionsRow_SetEnabled(BenillaOptionsFrameContainerBodyActionBarsRowMultiBar4,
                     SHOW_MULTI_ACTIONBAR_3)
+                return
+            end
+            if key == "Graphics" then
+                -- benilla's own: the row offers only the APIs this machine runs (`gxBackends`,
+                -- found at launch). With one there is nothing to choose: the row is greyed out,
+                -- names that API and has no tooltip. Empty (no renderer set up, as in a test
+                -- app) leaves the row as its OnLoad built it.
+                local row = BenillaOptionsFrameContainerBodyGraphicsRowGraphicsApi
+                local list = GetCVar("gxBackends") or ""
+                if list == "" then return end
+                local entries = {}
+                for api in string.gfind(list, "([^,]+)") do
+                    table.insert(entries, { text = BenillaGraphicsApi_Name(api), value = api })
+                end
+                row.entries = entries
+                BenillaOptionsDropdown_ShowValue(row)
+                if table.getn(entries) == 1 then
+                    UIDropDownMenu_SetText(entries[1].text, getglobal(row:GetName() .. "Dropdown"))
+                    row.tip = nil
+                    BenillaOptionsRow_SetEnabled(row, nil)
+                else
+                    row.tip = "BENILLA_TOOLTIP_GRAPHICS_API"
+                    BenillaOptionsRow_SetEnabled(row, 1)
+                end
                 return
             end
             if key ~= "Audio" then return end
